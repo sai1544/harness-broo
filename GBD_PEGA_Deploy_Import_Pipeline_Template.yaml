@@ -1,0 +1,1154 @@
+template:
+  name: GBD_PEGA_Deploy_Import_Pipeline
+  identifier: GBD_PEGA_Deploy_Import_Pipeline
+  versionLabel: v1
+  type: Pipeline
+  projectIdentifier: <+input>                 # SET to your Harness project identifier
+  tags:
+    source: bamboo
+    pattern: pega-deploy-import
+    evidence: 82-bamboo-import-plans
+  spec:
+    stages:
+      # ================================================================== STAGE 1: APPROVAL
+      # OPTIONAL 21/82 (26%) - Bamboo "Release Management" task / manual stage trigger.
+      # The gate runs BEFORE the package is fetched, so the whole fetch + import sequence can
+      # live in one deployment stage.
+      - stage:
+          name: Approval
+          identifier: Approval
+          type: Approval
+          tags: {}
+          failureStrategies:
+            - onFailure:
+                errors:
+                  - AllErrors
+                action:
+                  type: Abort
+          when:
+            pipelineStatus: Success
+            condition: <+pipeline.variables.requireApproval> == "true"
+          spec:
+            execution:
+              steps:
+                - step:
+                    name: Approve_Import
+                    identifier: Approve_Import
+                    type: HarnessApproval                # NATIVE
+                    timeout: 1d
+                    spec:
+                      approvalMessage: "Approve the Pega import into <+pipeline.variables.targetEnvironment>."
+                      includePipelineExecutionHistory: true
+                      approvers:
+                        userGroups: <+input>
+                        minimumCount: 1
+                        disallowPipelineExecutor: false
+                      approverInputs: []
+      # ============================================================== STAGE 2: PEGA DEPLOY
+      # A CD DEPLOYMENT stage (type: Deployment) using a CUSTOM DEPLOYMENT TEMPLATE, which is
+      # what the review asked for. Pega has no first-class Harness deployment type: the Custom
+      # Deployment Template is the supported way to model a third-party target, and it gives the
+      # stage everything a build (CI) stage cannot:
+      #   * service + environment + infrastructure definition, so the same template serves
+      #     DEV/SIT/UAT/PROD through environments instead of raw pipeline inputs,
+      #   * a real deployment record per environment (Services / Environments dashboards),
+      #   * automatic rollback execution on failure,
+      #   * steps that run on the DELEGATE (or on the instances the template fetches), which is
+      #     where prpcServiceUtils and the Pega archive folder actually live - the same host
+      #     model Bamboo used. There is therefore no build pod, no sharedPaths and no
+      #     cross-stage file-sharing problem: every step below runs on the same delegate and
+      #     works out of importDirectory on that host.
+      # The steps are grouped by phase (fetch+prepare / import / post-import / cleanup) rather
+      # than one step per Bamboo task; the Bamboo task switches now select blocks inside a step.
+      - stage:
+          name: Pega_Deploy
+          identifier: Pega_Deploy
+          type: Deployment
+          tags: {}
+          # A deployment stage must declare what happens when a step fails; StageRollback runs
+          # the rollbackSteps below (the Pega restore point / re-import).
+          failureStrategies:
+            - onFailure:
+                errors:
+                  - AllErrors
+                action:
+                  type: StageRollback
+          spec:
+            deploymentType: CustomDeployment
+            customDeploymentRef:
+              templateRef: <+input>              # Custom deployment template reference (resolved at save time)
+              versionLabel: <+input>
+            service:
+              serviceRef: <+pipeline.variables.serviceRef>
+              serviceInputs: <+input>
+            environment:
+              environmentRef: <+pipeline.variables.environmentRef>
+              deployToAll: false
+              environmentInputs: <+input>
+              infrastructureDefinitions:
+                - identifier: <+pipeline.variables.infrastructureRef>
+            execution:
+              steps:
+                # ---- CORE ------------------------------------------------------------------
+                # Mandatory first step of a Custom Deployment Template stage: it runs the
+                # instance script of the deployment template and registers the Pega node(s) as
+                # deployment instances, which is what makes the stage show up on the Services /
+                # Environments dashboards.
+                - step:
+                    name: Fetch_Instances
+                    identifier: Fetch_Instances
+                    type: FetchInstanceScript            # NATIVE (Custom Deployment)
+                    timeout: 10m
+                    spec: {}
+                # ---- FETCH AND PREPARE -----------------------------------------------------
+                # One delegate script for every task Bamboo ran before the import:
+                #   "Source code Checkout" / "Checkout Repository"  -> config repository
+                #   "repoDeploy" / "Artifact download from DEV" / "Import from Artifactory"
+                #                                                   CORE 82/82
+                #   "Deploying product file to Archive path" / "Initial folder setup" /
+                #   "File Permission Update on Server"            -> stageProductFile
+                #   "Copy INS Key File" + "Import INS Key Variable" -> resolveInsKeys
+                #   "Update Artifact detail in Environment property file" / "ConfigProperties"
+                #                                                   CORE (propertiesSource)
+                #   "Create Restore Point For Rollback"           -> createRestorePoint
+                #   "ORA error validation for RULE/DATA"          -> runDbValidation
+                - step:
+                    name: Fetch_And_Prepare
+                    identifier: Fetch_And_Prepare
+                    type: ShellScript                    # NATIVE (CD) - runs on the delegate
+                    timeout: 1h30m
+                    spec:
+                      shell: Bash
+                      onDelegate: true
+                      executionTarget: {}
+                      source:
+                        type: Inline
+                        spec:
+                          script: |
+                            set -e
+                            mkdir -p "$IMPORT_DIR" "$CONFIG_DIR"
+
+                            # ---- config repository (scripts, property + INS-key files) --------
+                            # RECOMMENDED: Use Harness Config Files (attach to service) or add a
+                            # GitClone step before this step instead of scripted git clone.
+                            # The scripted clone below exposes the token on the command line.
+                            if [ "$CLONE_CONFIG_REPO" = "true" ]; then
+                              rm -rf "$CONFIG_DIR"
+                              # Use git credential helper to avoid token on command line
+                              git config --global credential.helper '!f() { echo "username=git"; echo "password=$CONFIG_REPO_TOKEN"; }; f'
+                              git clone --depth 1 --branch "$CONFIG_REPO_BRANCH" \
+                                "$CONFIG_REPO_URL" "$CONFIG_DIR"
+                              git config --global --unset credential.helper
+                            fi
+
+                            # ---- download the package ----------------------------------------
+                            cd "$IMPORT_DIR"
+                            # Use JF_ACCESS_TOKEN to avoid exposing token on command line
+                            export JF_ACCESS_TOKEN="$ARTIFACTORY_TOKEN"
+                            jf c add deploy --url="$ARTIFACTORY_URL" --interactive=false --overwrite=true
+                            ARTIFACT="$ARTIFACT_INPUT"
+                            PREVIOUS=""
+                            if [ "$SELECTION" = "LATEST" ]; then
+                              jf rt search "$REPO/$SRC_PATH/$PATTERN" \
+                                --sort-by=created --sort-order=desc --limit=2 > search.json
+                              NAMES=$(sed -n 's#.*"path": *"[^"]*/\([^"/]*\)".*#\1#p' search.json)
+                              ARTIFACT=$(echo "$NAMES" | sed -n 1p)
+                              PREVIOUS=$(echo "$NAMES" | sed -n 2p)
+                            fi
+                            test -n "$ARTIFACT" && [ "$ARTIFACT" != "NA" ]
+                            jf rt download "$REPO/$SRC_PATH/$ARTIFACT" "$IMPORT_DIR/" \
+                              --flat=true --fail-no-op=true
+                            test -f "$IMPORT_DIR/$ARTIFACT"
+                            unset JF_ACCESS_TOKEN
+
+                            # ---- copy it into the folder the Pega node reads ------------------
+                            if [ "$STAGED" = "true" ]; then
+                              mkdir -p "$ARCHIVE_PATH"
+                              cp "$IMPORT_DIR/$ARTIFACT" "$ARCHIVE_PATH/"
+                              [ "$FILE_MODE" != "NA" ] && chmod "$FILE_MODE" "$ARCHIVE_PATH/$ARTIFACT"
+                              ls -l "$ARCHIVE_PATH/$ARTIFACT"
+                            fi
+
+                            # ---- product INS keys (one import per key) -------------------------
+                            if [ "$RESOLVE_INS_KEYS" = "true" ]; then
+                              KEYS="$INS_KEYS_INPUT"
+                              if [ "$KEYS" = "NA" ] && [ -f "$INS_KEY_FILE" ]; then
+                                # Bamboo copied this file from the config repo and injected it
+                                KEYS=$(grep -v '^ *#' "$INS_KEY_FILE" | grep -v '^ *$' | paste -sd, -)
+                              fi
+                              test -n "$KEYS"
+                              echo "product INS keys: $KEYS"
+                              printf '%s' "$KEYS" > "$IMPORT_DIR/ins_keys.txt"
+                            fi
+
+                            # ---- prpcServiceUtils properties ----------------------------------
+                            # import.archive.path is a single zip, or a folder when the plan
+                            # imports several product files ("import multiple product files").
+                            SRC_DIR="$IMPORT_DIR"
+                            [ "$STAGED" = "true" ] && SRC_DIR="$ARCHIVE_PATH"
+                            if [ "$IMPORT_ALL" = "true" ]; then
+                              ARCHIVE="$SRC_DIR"
+                            else
+                              ARCHIVE="$SRC_DIR/$ARTIFACT"
+                              test -f "$ARCHIVE"
+                            fi
+                            PROPS="$IMPORT_DIR/prpcServiceUtils.properties"
+                            if [ "$SOURCE" = "REPO" ]; then
+                              # the team keeps the file in the config repo; only the artifact
+                              # detail and the credentials are refreshed - this is what Bamboo's
+                              # "Update Artifact detail in Environment property file" does
+                              cp "$REPO_PROPS" "$PROPS"
+                              sed -i "/^import.archive.path=/d;/^pega.rest.password=/d" "$PROPS"
+                              {
+                                echo "import.archive.path=$ARCHIVE"
+                                echo "pega.rest.password=$PEGA_PASSWORD"
+                              } >> "$PROPS"
+                            else
+                              {
+                                echo "pega.rest.server.url=$PEGA_URL"
+                                echo "pega.rest.username=$PEGA_USER"
+                                echo "pega.rest.password=$PEGA_PASSWORD"
+                                echo "pega.system.name=$SYSTEM_NAME"
+                                echo "prpcserviceutils.pool.size=$POOL_SIZE"
+                                echo "prpcserviceutils.request.timeout=$REQUEST_TIMEOUT"
+                                echo "import.archive.path=$ARCHIVE"
+                                echo "import.mode=$IMPORT_MODE"
+                                echo "import.existingInstances=$EXISTING_INSTANCES"
+                                echo "import.commitRate=$COMMIT_RATE"
+                                echo "import.compileLibraries=$COMPILE_LIBRARIES"
+                                echo "import.preserveOrder=$PRESERVE_ORDER"
+                                echo "import.codesetName=$CODESET_NAME"
+                                echo "import.codesetVersion=$CODESET_VERSION"
+                                echo "import.skipBackup=$SKIP_BACKUP"
+                                echo "import.allowImportWithMissingDependencies=$ALLOW_MISSING_DEPS"
+                                echo "import.nofailonerror=$NO_FAIL_ON_ERROR"
+                                echo "import.bypassSchema=$BYPASS_SCHEMA"
+                                echo "import.allowInheritedConnections=$ALLOW_INHERITED"
+                                echo "import.async=false"
+                                echo "import.importFromRepository=false"
+                              } > "$PROPS"
+                            fi
+                            chmod 600 "$PROPS"
+                            # never print the file - it carries the Pega password
+                            grep -c . "$PROPS" > /dev/null
+
+                            # ---- restore point for the rollback (manageRestorePoints) ---------
+                            if [ "$CREATE_RESTORE_POINT" = "true" ]; then
+                              cp "$PROPS" rp.properties
+                              {
+                                echo "manageRestorePoints.action=create"
+                                echo "manageRestorePoints.restorePointLabel=$RESTORE_POINT_LABEL"
+                              } >> rp.properties
+                              "$PRPC_UTIL"/prpcServiceUtils.sh manageRestorePoints \
+                                --connPropFile rp.properties | tee rp.out
+                              RP=$(sed -n 's/.*[Rr]estore [Pp]oint [Nn]ame[^A-Za-z0-9_]*\([A-Za-z0-9_.:-]*\).*/\1/p' rp.out | head -1)
+                              test -n "$RP"
+                              # the rollback step reads the file: the restore point is optional
+                              # and rollback must not depend on a block that may not have run
+                              printf '%s' "$RP" > "$IMPORT_DIR/restore_point.txt"
+                              rm -f rp.properties
+                            fi
+
+                            # ---- DB validation ("ORA error validation for RULE/DATA") ---------
+                            if [ "$RUN_DB_VALIDATION" = "true" ]; then
+                              test -f "$DB_SCRIPT"
+                              for S in $(echo "$DB_SCHEMAS" | tr ',' ' '); do
+                                echo "validating $S"
+                                sh "$DB_SCRIPT" "$S"
+                              done
+                            fi
+
+                            PEGA_PACKAGE="$ARTIFACT"
+                            PEGA_PREVIOUS_PACKAGE="$PREVIOUS"
+                            PEGA_PROPS="$PROPS"
+                            PEGA_ARCHIVE="$ARCHIVE"
+                      environmentVariables:
+                        - name: CLONE_CONFIG_REPO
+                          type: String
+                          value: <+pipeline.variables.cloneConfigRepo>
+                        - name: CONFIG_REPO_URL
+                          type: String
+                          value: <+pipeline.variables.configRepoUrl>
+                        - name: CONFIG_REPO_BRANCH
+                          type: String
+                          value: <+pipeline.variables.configRepoBranch>
+                        - name: CONFIG_REPO_TOKEN
+                          type: Secret
+                          value: <+pipeline.variables.configRepoTokenSecret>
+                        - name: CONFIG_DIR
+                          type: String
+                          value: <+pipeline.variables.configDirectory>
+                        - name: ARTIFACTORY_URL
+                          type: String
+                          value: <+pipeline.variables.artifactoryUrl>
+                        - name: ARTIFACTORY_USER
+                          type: String
+                          value: <+pipeline.variables.artifactoryUser>
+                        - name: ARTIFACTORY_TOKEN
+                          type: Secret
+                          value: <+pipeline.variables.artifactoryTokenSecret>
+                        - name: REPO
+                          type: String
+                          value: <+pipeline.variables.artifactoryRepo>
+                        - name: SRC_PATH
+                          type: String
+                          value: <+pipeline.variables.artifactSourcePath>
+                        - name: SELECTION
+                          type: String
+                          value: <+pipeline.variables.artifactSelection>
+                        - name: PATTERN
+                          type: String
+                          value: <+pipeline.variables.artifactPattern>
+                        - name: ARTIFACT_INPUT
+                          type: String
+                          value: <+pipeline.variables.artifactName>
+                        - name: IMPORT_DIR
+                          type: String
+                          value: <+pipeline.variables.importDirectory>
+                        - name: STAGED
+                          type: String
+                          value: <+pipeline.variables.stageProductFile>
+                        - name: ARCHIVE_PATH
+                          type: String
+                          value: <+pipeline.variables.pegaArchivePath>
+                        - name: FILE_MODE
+                          type: String
+                          value: <+pipeline.variables.archiveFileMode>
+                        - name: RESOLVE_INS_KEYS
+                          type: String
+                          value: <+pipeline.variables.resolveInsKeys>
+                        - name: INS_KEY_FILE
+                          type: String
+                          value: <+pipeline.variables.insKeyFile>
+                        - name: INS_KEYS_INPUT
+                          type: String
+                          value: <+pipeline.variables.productInsKeys>
+                        - name: SOURCE
+                          type: String
+                          value: <+pipeline.variables.propertiesSource>
+                        - name: REPO_PROPS
+                          type: String
+                          value: <+pipeline.variables.repoPropertiesFile>
+                        - name: PEGA_URL
+                          type: String
+                          value: <+pipeline.variables.pegaUrl>
+                        - name: PEGA_USER
+                          type: String
+                          value: <+pipeline.variables.pegaUser>
+                        - name: PEGA_PASSWORD
+                          type: Secret
+                          value: <+pipeline.variables.pegaTokenSecret>
+                        - name: SYSTEM_NAME
+                          type: String
+                          value: <+pipeline.variables.pegaSystemName>
+                        - name: IMPORT_MODE
+                          type: String
+                          value: <+pipeline.variables.importMode>
+                        - name: EXISTING_INSTANCES
+                          type: String
+                          value: <+pipeline.variables.importExistingInstances>
+                        - name: COMMIT_RATE
+                          type: String
+                          value: <+pipeline.variables.importCommitRate>
+                        - name: COMPILE_LIBRARIES
+                          type: String
+                          value: <+pipeline.variables.importCompileLibraries>
+                        - name: PRESERVE_ORDER
+                          type: String
+                          value: <+pipeline.variables.importPreserveOrder>
+                        - name: CODESET_NAME
+                          type: String
+                          value: <+pipeline.variables.importCodesetName>
+                        - name: CODESET_VERSION
+                          type: String
+                          value: <+pipeline.variables.importCodesetVersion>
+                        - name: SKIP_BACKUP
+                          type: String
+                          value: <+pipeline.variables.importSkipBackup>
+                        - name: ALLOW_MISSING_DEPS
+                          type: String
+                          value: <+pipeline.variables.importAllowMissingDependencies>
+                        - name: NO_FAIL_ON_ERROR
+                          type: String
+                          value: <+pipeline.variables.importNoFailOnError>
+                        - name: BYPASS_SCHEMA
+                          type: String
+                          value: <+pipeline.variables.importBypassSchema>
+                        - name: ALLOW_INHERITED
+                          type: String
+                          value: <+pipeline.variables.importAllowInheritedConnections>
+                        - name: IMPORT_ALL
+                          type: String
+                          value: <+pipeline.variables.importAllInDirectory>
+                        - name: POOL_SIZE
+                          type: String
+                          value: <+pipeline.variables.poolSize>
+                        - name: REQUEST_TIMEOUT
+                          type: String
+                          value: <+pipeline.variables.requestTimeOut>
+                        - name: CREATE_RESTORE_POINT
+                          type: String
+                          value: <+pipeline.variables.createRestorePoint>
+                        - name: RESTORE_POINT_LABEL
+                          type: String
+                          value: <+pipeline.variables.restorePointLabel>
+                        - name: PRPC_UTIL
+                          type: String
+                          value: <+pipeline.variables.prpcUtilPath>
+                        - name: RUN_DB_VALIDATION
+                          type: String
+                          value: <+pipeline.variables.runDbValidation>
+                        - name: DB_SCRIPT
+                          type: String
+                          value: <+pipeline.variables.dbValidationScript>
+                        - name: DB_SCHEMAS
+                          type: String
+                          value: <+pipeline.variables.dbValidationSchemas>
+                      outputVariables:
+                        - name: PEGA_PACKAGE
+                          type: String
+                          value: PEGA_PACKAGE
+                        - name: PEGA_PREVIOUS_PACKAGE
+                          type: String
+                          value: PEGA_PREVIOUS_PACKAGE
+                        - name: PEGA_PROPS
+                          type: String
+                          value: PEGA_PROPS
+                        - name: PEGA_ARCHIVE
+                          type: String
+                          value: PEGA_ARCHIVE
+                # ---- CORE 82/82 ------------------------------------------------------------
+                # One step for all 14 Bamboo import task names, including the per-INS-key and
+                # the multi-product-file variants.
+                - step:
+                    name: Pega_Import
+                    identifier: Pega_Import_Step
+                    type: ShellScript                    # NATIVE (CD) - runs prpcServiceUtils
+                    timeout: 2h
+                    spec:
+                      shell: Bash
+                      onDelegate: true
+                      executionTarget: {}
+                      source:
+                        type: Inline
+                        spec:
+                          script: |
+                            set -e
+                            cd "$IMPORT_DIR"
+                            echo "importing $ARCHIVE"
+                            INS_KEYS=""
+                            [ -f "$IMPORT_DIR/ins_keys.txt" ] && INS_KEYS=$(cat "$IMPORT_DIR/ins_keys.txt")
+                            if [ "$USE_INS_KEYS" = "true" ] && [ -n "$INS_KEYS" ]; then
+                              # "import multiple inskey": one import per product INS key, in order
+                              for KEY in $(echo "$INS_KEYS" | tr ',' ' '); do
+                                [ -z "$KEY" ] && continue
+                                cp "$PROPS" ins.properties
+                                echo "import.productInsKey=$KEY" >> ins.properties
+                                "$PRPC_UTIL"/prpcServiceUtils.sh import --connPropFile ins.properties
+                              done
+                              rm -f ins.properties
+                            else
+                              "$PRPC_UTIL"/prpcServiceUtils.sh import --connPropFile "$PROPS"
+                            fi
+                            PEGA_IMPORT_STATUS=SUCCESS
+                      environmentVariables:
+                        - name: PRPC_UTIL
+                          type: String
+                          value: <+pipeline.variables.prpcUtilPath>
+                        - name: PROPS
+                          type: String
+                          value: <+steps.Fetch_And_Prepare.output.outputVariables.PEGA_PROPS>
+                        - name: ARCHIVE
+                          type: String
+                          value: <+steps.Fetch_And_Prepare.output.outputVariables.PEGA_ARCHIVE>
+                        - name: USE_INS_KEYS
+                          type: String
+                          value: <+pipeline.variables.resolveInsKeys>
+                        - name: IMPORT_DIR
+                          type: String
+                          value: <+pipeline.variables.importDirectory>
+                      outputVariables:
+                        - name: PEGA_IMPORT_STATUS
+                          type: String
+                          value: PEGA_IMPORT_STATUS
+                # ---- POST IMPORT -----------------------------------------------------------
+                # One delegate script for every check Bamboo ran after the import:
+                #   "Update Product INS key for Post Deploy activity" -> updatePostDeployInsKey
+                #   "Post Deployment Check"                          -> runPostDeployCheck
+                #   "Execute Automated Tests" + "Generate Summary Report" + "Generate HTML" +
+                #   "Upload HTML/Detailed Report/Screenshots"        -> runRegressionTests
+                #   application verification (Harness addition)      -> verifyAfterImport
+                #   PegaUnit suite                                   -> runPegaUnit
+                # The regression suite and the PegaUnit suite write JUnit XML into testReportDir.
+                # NOTE: the Tests tab (a 'reports' block) only exists on CI steps, so in this
+                # deployment stage the XML is summarised in the step log and pushed back to
+                # Artifactory next to the package, where the release evidence is kept. The CI
+                # export/build pipeline still renders its PegaUnit results on the Tests tab.
+                - step:
+                    name: Post_Import
+                    identifier: Post_Import
+                    type: ShellScript                    # NATIVE (CD)
+                    timeout: 3h
+                    spec:
+                      shell: Bash
+                      onDelegate: true
+                      executionTarget: {}
+                      source:
+                        type: Inline
+                        spec:
+                          script: |
+                            set -e
+                            mkdir -p "$REPORT_DIR"
+
+                            if [ "$UPDATE_INS_KEY" = "true" ]; then
+                              test -f "$INS_KEY_SCRIPT"
+                              sh "$INS_KEY_SCRIPT" "$PROPS"
+                            fi
+
+                            if [ "$RUN_POST_DEPLOY_CHECK" = "true" ]; then
+                              test -f "$POST_DEPLOY_SCRIPT"
+                              sh "$POST_DEPLOY_SCRIPT"
+                            fi
+
+                            # the runner writes its JUnit XML into REPORT_DIR
+                            if [ "$RUN_REGRESSION" = "true" ]; then
+                              test -f "$REGRESSION_SCRIPT"
+                              sh "$REGRESSION_SCRIPT"
+                              ls -l "$REPORT_DIR"
+                            fi
+
+                            if [ "$VERIFY" = "true" ]; then
+                              code=$(curl -s -o "$REPORT_DIR/verify_import.json" -w '%{http_code}' \
+                                -u "$PEGA_USER:$PEGA_PASSWORD" \
+                                "$PEGA_URL/api/v1/applications/$PEGA_APP")
+                              echo "HTTP $code"
+                              cat "$REPORT_DIR/verify_import.json" || true
+                              [ "$code" = "200" ]
+                            fi
+
+                            # 'Accept: application/xml' makes the Pega unit-test service answer
+                            # with the JUnit XML report
+                            if [ "$RUN_PEGA_UNIT" = "true" ]; then
+                              curl -sSf -u "$PEGA_USER:$PEGA_PASSWORD" \
+                                -H 'Accept: application/xml' \
+                                -X POST "$PEGA_URL/api/v1/unittests/suites/$SUITE" \
+                                -o "$REPORT_DIR/pegaunit-junit.xml"
+                              grep -o 'tests="[0-9]*"\|failures="[0-9]*"\|errors="[0-9]*"' \
+                                "$REPORT_DIR/pegaunit-junit.xml" | head -10
+                            fi
+
+                            # keep the JUnit XML with the release evidence in Artifactory
+                            if [ "$PUBLISH_REPORTS" = "true" ] && ls "$REPORT_DIR"/*.xml >/dev/null 2>&1; then
+                              jf rt upload "$REPORT_DIR/*.xml" \
+                                "$REPO/$SRC_PATH/reports/$PIPELINE_ID-$BUILD_ID/" \
+                                --url "$ARTIFACTORY_URL" --user "$ARTIFACTORY_USER" \
+                                --password "$ARTIFACTORY_TOKEN" --flat=true --fail-no-op=true
+                            fi
+                      environmentVariables:
+                        - name: PROPS
+                          type: String
+                          value: <+steps.Fetch_And_Prepare.output.outputVariables.PEGA_PROPS>
+                        - name: UPDATE_INS_KEY
+                          type: String
+                          value: <+pipeline.variables.updatePostDeployInsKey>
+                        - name: INS_KEY_SCRIPT
+                          type: String
+                          value: <+pipeline.variables.postDeployInsKeyScript>
+                        - name: RUN_POST_DEPLOY_CHECK
+                          type: String
+                          value: <+pipeline.variables.runPostDeployCheck>
+                        - name: POST_DEPLOY_SCRIPT
+                          type: String
+                          value: <+pipeline.variables.postDeployScript>
+                        - name: RUN_REGRESSION
+                          type: String
+                          value: <+pipeline.variables.runRegressionTests>
+                        - name: REGRESSION_SCRIPT
+                          type: String
+                          value: <+pipeline.variables.regressionTestScript>
+                        - name: REPORT_DIR
+                          type: String
+                          value: <+pipeline.variables.testReportDir>
+                        - name: VERIFY
+                          type: String
+                          value: <+pipeline.variables.verifyAfterImport>
+                        - name: RUN_PEGA_UNIT
+                          type: String
+                          value: <+pipeline.variables.runPegaUnit>
+                        - name: SUITE
+                          type: String
+                          value: <+pipeline.variables.pegaUnitSuite>
+                        - name: PEGA_URL
+                          type: String
+                          value: <+pipeline.variables.pegaUrl>
+                        - name: PEGA_USER
+                          type: String
+                          value: <+pipeline.variables.pegaUser>
+                        - name: PEGA_PASSWORD
+                          type: Secret
+                          value: <+pipeline.variables.pegaTokenSecret>
+                        - name: PEGA_APP
+                          type: String
+                          value: <+pipeline.variables.pegaApplicationName>
+                        - name: PUBLISH_REPORTS
+                          type: String
+                          value: <+pipeline.variables.publishTestReports>
+                        - name: ARTIFACTORY_URL
+                          type: String
+                          value: <+pipeline.variables.artifactoryUrl>
+                        - name: ARTIFACTORY_USER
+                          type: String
+                          value: <+pipeline.variables.artifactoryUser>
+                        - name: ARTIFACTORY_TOKEN
+                          type: Secret
+                          value: <+pipeline.variables.artifactoryTokenSecret>
+                        - name: REPO
+                          type: String
+                          value: <+pipeline.variables.artifactoryRepo>
+                        - name: SRC_PATH
+                          type: String
+                          value: <+pipeline.variables.artifactSourcePath>
+                        - name: PIPELINE_ID
+                          type: String
+                          value: <+pipeline.identifier>
+                        - name: BUILD_ID
+                          type: String
+                          value: <+pipeline.sequenceId>
+                # ---- OPTIONAL 21/82 (26%) --------------------------------------------------
+                # Bamboo "Remove Artifact from Share Folder" / "CleanUpMemory" / "Kill Process" /
+                # "Delete (Archived) Test Execution Records".
+                - step:
+                    name: Cleanup_Import_Folder
+                    identifier: Cleanup_Import_Folder
+                    type: ShellScript                    # NATIVE (CD) - housekeeping
+                    timeout: 10m
+                    when:
+                      stageStatus: All
+                      condition: <+pipeline.variables.cleanupImportFolder> == "true"
+                    spec:
+                      shell: Bash
+                      onDelegate: true
+                      executionTarget: {}
+                      source:
+                        type: Inline
+                        spec:
+                          script: |
+                            # the restore point file is kept: the rollback step reads it
+                            rm -f "$IMPORT_DIR/$ARTIFACT" "$IMPORT_DIR/prpcServiceUtils.properties" \
+                                  "$IMPORT_DIR/search.json"
+                            [ "$STAGED" = "true" ] && rm -f "$ARCHIVE_PATH/$ARTIFACT"
+                            exit 0
+                      environmentVariables:
+                        - name: IMPORT_DIR
+                          type: String
+                          value: <+pipeline.variables.importDirectory>
+                        - name: ARCHIVE_PATH
+                          type: String
+                          value: <+pipeline.variables.pegaArchivePath>
+                        - name: STAGED
+                          type: String
+                          value: <+pipeline.variables.stageProductFile>
+                        - name: ARTIFACT
+                          type: String
+                          value: <+steps.Fetch_And_Prepare.output.outputVariables.PEGA_PACKAGE>
+                      outputVariables: []
+              rollbackSteps:
+                # A deployment stage runs these automatically when a step above fails - this is
+                # the Bamboo Rollback_SolutionCentral_731 plan (-action rollback +
+                # rollback.restorePointName). rollbackMode = REIMPORT re-imports the previous
+                # package instead.
+                - step:
+                    name: Rollback_To_Restore_Point
+                    identifier: Rollback_To_Restore_Point
+                    type: ShellScript                      # NATIVE (CD)
+                    timeout: 2h
+                    when:
+                      stageStatus: All        # rollback steps already only run on failure
+                      condition: <+pipeline.variables.enableRollback> == "true"
+                    spec:
+                      shell: Bash
+                      onDelegate: true
+                      executionTarget: {}
+                      source:
+                        type: Inline
+                        spec:
+                          script: |
+                            set -e
+                            cd "$IMPORT_DIR"
+                            # the restore point is read from the file on the delegate: it is
+                            # created by an optional block, so this step must not reference a
+                            # step output that may never have been produced
+                            RESTORE_POINT=""
+                            [ -f "$IMPORT_DIR/restore_point.txt" ] && RESTORE_POINT=$(cat "$IMPORT_DIR/restore_point.txt")
+                            {
+                              echo "pega.rest.server.url=$PEGA_URL"
+                              echo "pega.rest.username=$PEGA_USER"
+                              echo "pega.rest.password=$PEGA_PASSWORD"
+                              echo "pega.system.name=$SYSTEM_NAME"
+                            } > rb.properties
+                            chmod 600 rb.properties
+                            if [ "$MODE" = "RESTORE_POINT" ] && [ -n "$RESTORE_POINT" ]; then
+                              echo "rollback.restorePointName=$RESTORE_POINT" >> rb.properties
+                              "$PRPC_UTIL"/prpcServiceUtils.sh rollback --connPropFile rb.properties
+                              rm -f rb.properties
+                              exit 0
+                            fi
+                            PREVIOUS="$PREVIOUS_INPUT"
+                            if [ -z "$PREVIOUS" ] || [ "$PREVIOUS" = "NA" ]; then
+                              PREVIOUS="$PREVIOUS_RESOLVED"
+                            fi
+                            test -n "$PREVIOUS"
+                            if [ ! -f "$IMPORT_DIR/$PREVIOUS" ]; then
+                              jf rt download "$REPO/$SRC_PATH/$PREVIOUS" "$IMPORT_DIR/" \
+                                --url "$ARTIFACTORY_URL" --user "$ARTIFACTORY_USER" \
+                                --password "$ARTIFACTORY_TOKEN" --flat=true --fail-no-op=true
+                            fi
+                            echo "import.archive.path=$IMPORT_DIR/$PREVIOUS" >> rb.properties
+                            echo "import.mode=import" >> rb.properties
+                            "$PRPC_UTIL"/prpcServiceUtils.sh import --connPropFile rb.properties
+                            rm -f rb.properties
+                      environmentVariables:
+                        - name: PRPC_UTIL
+                          type: String
+                          value: <+pipeline.variables.prpcUtilPath>
+                        - name: MODE
+                          type: String
+                          value: <+pipeline.variables.rollbackMode>
+                        - name: PEGA_URL
+                          type: String
+                          value: <+pipeline.variables.pegaUrl>
+                        - name: PEGA_USER
+                          type: String
+                          value: <+pipeline.variables.pegaUser>
+                        - name: PEGA_PASSWORD
+                          type: Secret
+                          value: <+pipeline.variables.pegaTokenSecret>
+                        - name: SYSTEM_NAME
+                          type: String
+                          value: <+pipeline.variables.pegaSystemName>
+                        - name: IMPORT_DIR
+                          type: String
+                          value: <+pipeline.variables.importDirectory>
+                        - name: ARTIFACTORY_URL
+                          type: String
+                          value: <+pipeline.variables.artifactoryUrl>
+                        - name: ARTIFACTORY_USER
+                          type: String
+                          value: <+pipeline.variables.artifactoryUser>
+                        - name: ARTIFACTORY_TOKEN
+                          type: Secret
+                          value: <+pipeline.variables.artifactoryTokenSecret>
+                        - name: REPO
+                          type: String
+                          value: <+pipeline.variables.artifactoryRepo>
+                        - name: SRC_PATH
+                          type: String
+                          value: <+pipeline.variables.artifactSourcePath>
+                        - name: PREVIOUS_RESOLVED
+                          type: String
+                          value: <+steps.Fetch_And_Prepare.output.outputVariables.PEGA_PREVIOUS_PACKAGE>
+                        - name: PREVIOUS_INPUT
+                          type: String
+                          value: <+pipeline.variables.previousArtifactName>
+                      outputVariables: []
+      # ------------------------------------------------------------------------------------------
+      # NOTIFY STAGE - Bamboo "Email notification for Release Notes" / "Email HTML Test Execution
+      # Report". A Custom stage needs no infrastructure and can still read the step outputs of the
+      # deployment stage above.
+      # ------------------------------------------------------------------------------------------
+      - stage:
+          name: Notify
+          identifier: Notify
+          type: Custom
+          tags: {}
+          # a failed notification must not fail the release
+          failureStrategies:
+            - onFailure:
+                errors:
+                  - AllErrors
+                action:
+                  type: Ignore
+          when:
+            pipelineStatus: All
+            condition: <+pipeline.variables.sendNotification> == "true"
+          spec:
+            execution:
+              steps:
+                - step:
+                    name: Notify_Release_Notes
+                    identifier: Notify_Release_Notes
+                    type: Email                          # NATIVE
+                    timeout: 10m
+                    spec:
+                      to: <+pipeline.variables.notificationTo>
+                      cc: <+pipeline.variables.notificationCc>
+                      subject: "Pega import <+pipeline.variables.apmId> / <+pipeline.variables.pegaApplicationName> <+pipeline.variables.pegaApplicationVersion> -> <+pipeline.variables.targetEnvironment> : <+pipeline.stages.Pega_Deploy.status>"
+                      body: "Package <+pipeline.stages.Pega_Deploy.spec.execution.steps.Fetch_And_Prepare.output.outputVariables.PEGA_PACKAGE> imported into <+pipeline.variables.targetEnvironment>. Execution: <+pipeline.execution.url>"
+
+    # =========================================================================================
+    # VARIABLES - grouped stage by stage and step by step, in execution order.
+    # Every OPTIONAL task has its own true/false switch; CORE tasks have no switch.
+    # Defaults are the values / the behaviour of the majority of the 82 Bamboo import plans.
+    # =========================================================================================
+    variables:
+      # -----------------------------------------------------------------------------------
+      # GROUP 0 - PIPELINE IDENTITY
+      # -----------------------------------------------------------------------------------
+      - name: apmId
+        type: String
+        description: "APM ID of the application being deployed"
+        value: <+input>
+      - name: appName
+        type: String
+        description: "Application short name"
+        value: <+input>
+      - name: pegaApplicationName
+        type: String
+        description: "Pega application (RULE-APPLICATION) being imported"
+        value: <+input>
+      - name: pegaApplicationVersion
+        type: String
+        description: "Expected Pega application version after the import"
+        value: <+input>
+
+      # -----------------------------------------------------------------------------------
+      # STAGE 1: Approve_Import (HarnessApproval - NATIVE)   OPTIONAL 21/82 (26%)
+      # -----------------------------------------------------------------------------------
+      - name: requireApproval
+        type: String
+        description: "SWITCH - Bamboo 'Release Management' gate. Off for DEV, on above."
+        value: <+input>.allowedValues(true,false).default(true)
+
+      # -----------------------------------------------------------------------------------
+      # STAGE 2: deployment stage wiring (Custom Deployment Template)
+      # -----------------------------------------------------------------------------------
+      - name: deploymentTemplateRef
+        type: String
+        description: "Custom Deployment Template (deployment type 'Pega') this stage uses; its
+                      instance script lists the Pega nodes and its variables hold the node/host
+                      details"
+        value: <+input>
+      - name: deploymentTemplateVersion
+        type: String
+        description: "Version label of the Custom Deployment Template"
+        value: <+input>.default(v1)
+      - name: serviceRef
+        type: String
+        description: "Harness service of deployment type CustomDeployment representing the Pega
+                      application (one service per Pega application)"
+        value: <+input>
+      - name: environmentRef
+        type: String
+        description: "Harness environment of the target Pega instance (DEV/SIT/UAT/PROD)"
+        value: <+input>
+      - name: infrastructureRef
+        type: String
+        description: "Infrastructure definition inside that environment; it carries the delegate
+                      selector of the delegate that reaches the Pega node"
+        value: <+input>
+
+      # ---- STAGE 2 / STEP 2.2: Fetch_And_Prepare (ShellScript on the delegate) -----------
+      # Config repository holding the deployment scripts, the property file and the INS keys
+      # (Bamboo: Efuse, SCBambooScripts_Master, SPSPEGA_8, ...).
+      - name: cloneConfigRepo
+        type: String
+        description: "SWITCH - clone the config repository on the delegate (Bamboo 'Checkout
+                      Repository'). false = the files are already on the delegate / are attached
+                      as Config Files on the service."
+        value: <+input>.allowedValues(true,false).default(true)
+      - name: configRepoUrl
+        type: String
+        description: "HTTPS clone URL of the config repository, e.g.
+                      https://bitbucket.elevancehealth.com/PROJECT/pega-deploy-config.git"
+        value: <+input>
+      - name: configRepoBranch
+        type: String
+        description: "Branch of the config repository"
+        value: <+input>.default(master)
+      - name: configRepoTokenSecret
+        type: String
+        description: "Harness secret id holding the token used to clone the config repository"
+        value: <+input>
+      - name: configDirectory
+        type: String
+        description: "Folder on the delegate the config repository is cloned into"
+        value: <+input>.default(/opt/harness-pega/config)
+      # The Artifactory coordinate is an ordinary input - NOT a build-pipeline reference.
+      - name: artifactoryUrl
+        type: String
+        description: "Artifactory base URL, e.g. https://artifactory.elevancehealth.com/artifactory"
+        value: <+input>
+      - name: artifactoryUser
+        type: String
+        description: "Artifactory service account used by the JFrog CLI download"
+        value: <+input>
+      - name: artifactoryTokenSecret
+        type: String
+        description: "Harness secret id holding the Artifactory API token"
+        value: <+input>
+      - name: artifactoryRepo
+        type: String
+        description: "Artifactory repository holding the product file"
+        value: <+input>
+      - name: artifactSourcePath
+        type: String
+        description: "Path of the package, e.g. <app>/PEGA/<release date>"
+        value: <+input>
+      - name: artifactSelection
+        type: String
+        description: "LATEST = the pipeline resolves the newest package matching artifactPattern
+                      from Artifactory itself. EXACT = import the file named in artifactName."
+        value: <+input>.allowedValues(LATEST,EXACT).default(LATEST)
+      - name: artifactPattern
+        type: String
+        description: "Used when artifactSelection = LATEST, e.g. *.zip"
+        value: <+input>.default(*.zip)
+      - name: artifactName
+        type: String
+        description: "Used when artifactSelection = EXACT: the exact product file (NA for LATEST)"
+        value: <+input>.default(NA)
+      - name: importDirectory
+        type: String
+        description: "Working folder of the deployment ON THE DELEGATE: the package, the
+                      properties file, the INS keys and the restore point live here. Every step
+                      of the stage runs on the same delegate, so no sharedPath is involved."
+        value: <+input>.default(/opt/harness-pega/import)
+      # staging onto the Pega folder (Bamboo 'Deploying product file to Archive path' 44/82)
+      - name: stageProductFile
+        type: String
+        description: "SWITCH - copy the product file into the folder the Pega node reads
+                      (Bamboo 'Deploying product file to Archive path' + folder setup).
+                      false = import straight from importDirectory."
+        value: <+input>.allowedValues(true,false).default(true)
+      - name: pegaArchivePath
+        type: String
+        description: "import.archive.path - Bamboo used /apps/DevOps/Products/Build_<n>"
+        value: <+input>.default(/apps/DevOps/Products)
+      - name: archiveFileMode
+        type: String
+        description: "chmod applied to the staged file (Bamboo 'File Permission Update on
+                      Server'); NA = leave the permissions as they are"
+        value: <+input>.default(NA)
+      # target Pega instance (used by several blocks and steps)
+      - name: targetEnvironment
+        type: String
+        description: "Target Pega environment - drives the input set and the release note"
+        value: <+input>.allowedValues(DEV,SBX,CI,SIT,CRT,UAT,PERF,PROD)
+      - name: pegaUrl
+        type: String
+        description: "Target Pega REST endpoint (both /prweb/PRRestService and /prweb/api/ are in
+                      use across the 82 plans)"
+        value: <+input>
+      - name: pegaUser
+        type: String
+        description: "Pega service account on the target instance"
+        value: <+input>
+      - name: pegaTokenSecret
+        type: String
+        description: "Harness secret id with the Pega password / API token of the target instance"
+        value: <+input>
+      - name: pegaSystemName
+        type: String
+        description: "prpcServiceUtils system name (Bamboo: DefaultSystem / DefaultSystem.<env>)"
+        value: <+input>.default(DefaultSystem)
+      - name: prpcUtilPath
+        type: String
+        description: "prpcServiceUtils scripts folder on the delegate host"
+        value: <+input>.default(/opt/prpcServiceUtils/scripts)
+      - name: poolSize
+        type: String
+        description: "prpcserviceutils.pool.size (Bamboo: 5)"
+        value: <+input>.default(5)
+      - name: requestTimeOut
+        type: String
+        description: "prpcserviceutils.request.timeout in seconds (Bamboo: 300)"
+        value: <+input>.default(300)
+      # product INS keys (Bamboo 'Copy INS Key File' + 'Import INS Key Variable' 26/82)
+      - name: resolveInsKeys
+        type: String
+        description: "SWITCH - import per product INS key (Bamboo 'import multiple inskey')"
+        value: <+input>.allowedValues(true,false).default(false)
+      - name: insKeyFile
+        type: String
+        description: "INS-key file in the config repository, one key per line"
+        value: <+input>.default(/opt/harness-pega/config/inskey.properties)
+      - name: productInsKeys
+        type: String
+        description: "Comma-separated INS keys; overrides insKeyFile when not NA"
+        value: <+input>.default(NA)
+      # prpcServiceUtils properties (CORE)
+      - name: propertiesSource
+        type: String
+        description: "GENERATE = build the prpcServiceUtils properties from the inputs below
+                      (recommended). REPO = take the file the team keeps in the config repository
+                      and only refresh the artifact detail + password, like Bamboo's 'Update
+                      Artifact detail in Environment property file'."
+        value: <+input>.allowedValues(GENERATE,REPO).default(GENERATE)
+      - name: repoPropertiesFile
+        type: String
+        description: "Used when propertiesSource = REPO"
+        value: <+input>.default(/opt/harness-pega/config/prpcServiceUtils.properties)
+      - name: importMode
+        type: String
+        description: "import.mode - import updates existing instances, install only adds new ones"
+        value: <+input>.allowedValues(import,install).default(import)
+      - name: importExistingInstances
+        type: String
+        description: "import.existingInstances"
+        value: <+input>.allowedValues(skip,override).default(skip)
+      - name: importCommitRate
+        type: String
+        description: "import.commitRate"
+        value: <+input>.default(100)
+      - name: importCompileLibraries
+        type: String
+        description: "import.compileLibraries"
+        value: <+input>.allowedValues(true,false).default(true)
+      - name: importPreserveOrder
+        type: String
+        description: "import.preserveOrder"
+        value: <+input>.allowedValues(true,false).default(true)
+      - name: importCodesetName
+        type: String
+        description: "import.codesetName"
+        value: <+input>.default(Customer)
+      - name: importCodesetVersion
+        type: String
+        description: "import.codesetVersion"
+        value: <+input>.default(06-01-01)
+      - name: importSkipBackup
+        type: String
+        description: "import.skipBackup"
+        value: <+input>.allowedValues(true,false).default(false)
+      - name: importAllowMissingDependencies
+        type: String
+        description: "import.allowImportWithMissingDependencies"
+        value: <+input>.allowedValues(true,false).default(false)
+      - name: importNoFailOnError
+        type: String
+        description: "import.nofailonerror"
+        value: <+input>.allowedValues(true,false).default(false)
+      - name: importBypassSchema
+        type: String
+        description: "import.bypassSchema - true when the DDL was applied manually"
+        value: <+input>.allowedValues(true,false).default(false)
+      - name: importAllowInheritedConnections
+        type: String
+        description: "import.allowInheritedConnections"
+        value: <+input>.allowedValues(true,false).default(false)
+      - name: importAllInDirectory
+        type: String
+        description: "true = import every archive in the folder (Bamboo 'import multiple product
+                      files'); false = import the single resolved product file"
+        value: <+input>.allowedValues(true,false).default(false)
+      # restore point (Bamboo 'Create Restore Point For Rollback' 10/82)
+      - name: createRestorePoint
+        type: String
+        description: "SWITCH - Bamboo 'Create Restore Point For Rollback'. Required for
+                      rollbackMode = RESTORE_POINT."
+        value: <+input>.allowedValues(true,false).default(true)
+      - name: restorePointLabel
+        type: String
+        description: "manageRestorePoints.restorePointLabel"
+        value: <+input>.default(<+pipeline.variables.appName>_<+pipeline.sequenceId>)
+      # DB validation (Bamboo 'ORA error validation for RULE / DATA' 6/82)
+      - name: runDbValidation
+        type: String
+        description: "SWITCH - Bamboo 'ORA error validation for RULE / DATA'"
+        value: <+input>.allowedValues(true,false).default(false)
+      - name: dbValidationScript
+        type: String
+        description: "Validation script in the config repository"
+        value: <+input>.default(/opt/harness-pega/config/ora_error_check.sh)
+      - name: dbValidationSchemas
+        type: String
+        description: "Comma-separated schemas to check (Bamboo checked RULE and DATA)"
+        value: <+input>.default(RULE,DATA)
+
+      # ---- STAGE 2 / STEP 2.3: Pega_Import (ShellScript)   CORE 82/82 -------------------
+      # (no switch - this step is what makes the pipeline a Pega deploy)
+
+      # ---- STAGE 2 / STEP 2.4: Post_Import (ShellScript) -------------------------------
+      - name: updatePostDeployInsKey
+        type: String
+        description: "SWITCH - Bamboo 'Update Product INS key for Post Deploy activity' (24/82)"
+        value: <+input>.allowedValues(true,false).default(false)
+      - name: postDeployInsKeyScript
+        type: String
+        description: "Script in the config repository that runs the post-deploy activity"
+        value: <+input>.default(/opt/harness-pega/config/post_deploy_inskey.sh)
+      - name: runPostDeployCheck
+        type: String
+        description: "SWITCH - Bamboo 'Post Deployment Check' (22/82)"
+        value: <+input>.allowedValues(true,false).default(false)
+      - name: postDeployScript
+        type: String
+        description: "Post-deployment check script in the config repository"
+        value: <+input>.default(/opt/harness-pega/config/post_deploy_check.sh)
+      - name: runRegressionTests
+        type: String
+        description: "SWITCH - Bamboo 'Execute Automated Tests' + report generation/upload (3/82)"
+        value: <+input>.allowedValues(true,false).default(false)
+      - name: regressionTestScript
+        type: String
+        description: "Test runner script in the QA repository"
+        value: <+input>.default(/opt/harness-pega/config/run_regression.sh)
+      - name: testReportDir
+        type: String
+        description: "Folder on the delegate the regression runner and the PegaUnit suite write
+                      their JUnit XML into"
+        value: <+input>.default(/opt/harness-pega/reports)
+      - name: publishTestReports
+        type: String
+        description: "SWITCH - upload the JUnit XML of this deployment to Artifactory next to the
+                      package (Bamboo 'Upload HTML / Detailed Report'). The Tests tab itself is a
+                      CI-stage feature; the CI export pipeline renders its PegaUnit results there."
+        value: <+input>.allowedValues(true,false).default(true)
+      - name: verifyAfterImport
+        type: String
+        description: "SWITCH - verify the application on the target instance after the import"
+        value: <+input>.allowedValues(true,false).default(true)
+      - name: runPegaUnit
+        type: String
+        description: "SWITCH - run the PegaUnit suite on the target instance"
+        value: <+input>.allowedValues(true,false).default(false)
+      - name: pegaUnitSuite
+        type: String
+        description: "PegaUnit suite id"
+        value: <+input>.default(NA)
+
+      # ---- STAGE 2 / STEP 2.5: Cleanup_Import_Folder   OPTIONAL 21/82 (26%) ------------
+      - name: cleanupImportFolder
+        type: String
+        description: "SWITCH - Bamboo 'Remove Artifact from Share Folder'"
+        value: <+input>.allowedValues(true,false).default(true)
+
+      # ---- STAGE 2 / ROLLBACK: Rollback_To_Restore_Point ---------------------------------
+      - name: enableRollback
+        type: String
+        description: "SWITCH - roll back automatically when the import fails"
+        value: <+input>.allowedValues(true,false).default(true)
+      - name: rollbackMode
+        type: String
+        description: "RESTORE_POINT = roll back to the restore point (what the Bamboo rollback
+                      plan does); REIMPORT = re-import the previous package"
+        value: <+input>.allowedValues(RESTORE_POINT,REIMPORT).default(RESTORE_POINT)
+      - name: previousArtifactName
+        type: String
+        description: "Only for rollbackMode = REIMPORT: override the previous package; NA uses the
+                      one this pipeline resolved itself in stage 2"
+        value: <+input>.default(NA)
+
+      # ---- STAGE Notify: Notify_Release_Notes (Email - NATIVE)   OPT 18/82 (22%) --------
+      - name: sendNotification
+        type: String
+        description: "SWITCH - Bamboo 'Email notification for Release Notes'"
+        value: <+input>.allowedValues(true,false).default(false)
+      - name: notificationTo
+        type: String
+        description: "Recipients (comma separated)"
+        value: <+input>.default(NA)
+      - name: notificationCc
+        type: String
+        description: "CC recipients (comma separated)"
+        value: <+input>.default(NA)

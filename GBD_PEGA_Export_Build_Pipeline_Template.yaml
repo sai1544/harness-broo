@@ -1,0 +1,814 @@
+template:
+  name: GBD_PEGA_Export_Build_Pipeline
+  identifier: GBD_PEGA_Export_Build_Pipeline
+  versionLabel: v1
+  type: Pipeline
+  projectIdentifier: <+input>               # SET to your Harness project identifier
+  tags:
+    source: bamboo
+    pattern: pega-export-build
+  spec:
+    stages:
+      # ------------------------------------------------------------------------------------------
+      # ONE STAGE - Bamboo runs these plans as a single stage ('Export From Dev' / 'Pega_Export')
+      # with a single job, and every step works on the same workspace. Keeping one Harness stage
+      # keeps the exported product file on the same pod, so no artifact has to cross a stage
+      # boundary and there is nothing to synchronise.
+      #
+      # The Run steps are grouped by phase (prepare / build / verify) instead of one step per
+      # Bamboo task: every extra Run step is another container in the CI pod, and the pod waits
+      # for all of them during initialise. The Bamboo task switches are kept - they now select
+      # blocks inside a step instead of whole steps.
+      # ------------------------------------------------------------------------------------------
+      - stage:
+          name: Pega_Export_Build
+          identifier: Pega_Export_Build
+          type: CI
+          tags: {}
+          failureStrategies:
+            - onFailure:
+                errors:
+                  - AllErrors
+                action:
+                  type: Abort
+          spec:
+            cloneCodebase: false         # the repositories are cloned by the native GitClone steps
+            sharedPaths:
+              - <+pipeline.variables.exportWorkDir>
+            infrastructure:
+              # NOTE: KubernetesDirect is used here. Consider using Harness Cloud if Pega and
+              # Artifactory are publicly reachable. Use KubernetesDirect if:
+              #   - Pega is on a private network
+              #   - Artifactory requires VPN/private network access
+              #   - Security policies require builds to run in your own infrastructure
+              type: KubernetesDirect
+              spec:
+                connectorRef: <+pipeline.variables.k8sConnectorRef>
+                namespace: <+pipeline.variables.k8sNamespace>
+            execution:
+              steps:
+                # STEP 1 - the application repository of this build (Bamboo 'Checkout Repository' /
+                # 'Source code Checkout' / 'PEGA 8'):
+                #   RULE_EXPORT -> the Pega rules / DevOps-scripts repo of the application
+                #   JVM_PACKAGE -> the Pega custom-Java (JVM/GAP) repo of the same application
+                - step:
+                    name: Clone_Application_Repo
+                    identifier: Clone_Application_Repo
+                    type: GitClone                      # NATIVE
+                    timeout: 10m
+                    spec:
+                      connectorRef: <+pipeline.variables.pegaRepoConnectorRef>
+                      repoName: <+pipeline.variables.pegaRepo>
+                      cloneDirectory: <+pipeline.variables.appDir>
+                      build:
+                        type: branch
+                        spec:
+                          branch: <+pipeline.variables.pegaBranch>
+                # STEP 2 - helper / DevOps-scripts repository (Bamboo 'Checkout Default
+                # Repository', gbd_pega_build, DevopsUtilities, prpcServiceUtils wrapper scripts).
+                - step:
+                    name: Clone_Build_Helper_Repo
+                    identifier: Clone_Build_Helper_Repo
+                    type: GitClone                      # NATIVE
+                    timeout: 10m
+                    when:
+                      stageStatus: Success
+                      condition: <+pipeline.variables.cloneHelperRepo> == "true"
+                    spec:
+                      connectorRef: <+pipeline.variables.helperRepoConnectorRef>
+                      repoName: <+pipeline.variables.helperRepo>
+                      cloneDirectory: <+pipeline.variables.helperDir>
+                      build:
+                        type: branch
+                        spec:
+                          branch: <+pipeline.variables.helperBranch>
+                # STEP 3 - PREPARE. One container for every task Bamboo ran before the export:
+                #   'generate Product rule list from Dev' / 'Validate Product files to be built' /
+                #   'Get Branches Involved.'                     -> validateProductList
+                #   'Handle unlock ruleset version' / 'Lock Ruleset Versions'
+                #                                                -> handleRulesetVersions
+                #   'ins keys' / 'multiple ins' / 'Get Product Name from INSKey'
+                #                                                -> resolveInsKeys
+                #   'Replace' / 'team2' / 'settings.xml' / 'update import path in properties'
+                #                                                -> propertiesSource (RULE_EXPORT)
+                #   'File permission update on DEV/sit server' / 'Initial folder setup'
+                #                                                -> prepareExportFolder
+                #   'Download previous build from artifactory'    -> downloadPreviousBuild
+                - step:
+                    name: Pega_Prepare
+                    identifier: Pega_Prepare
+                    type: Run                           # CUSTOM - plan-owned scripts
+                    timeout: 45m
+                    spec:
+                      connectorRef: <+pipeline.variables.dockerConnectorRef>
+                      image: <+pipeline.variables.buildImage>
+                      shell: Sh
+                      envVariables:
+                        BUILD_MODE: <+pipeline.variables.buildMode>
+                        WORK_DIR: <+pipeline.variables.exportWorkDir>
+                        APP_DIR: <+pipeline.variables.appDir>
+                        HELPER_DIR: <+pipeline.variables.helperDir>
+                        VALIDATE_PRODUCT_LIST: <+pipeline.variables.validateProductList>
+                        PRODUCT_LIST_FILE: <+pipeline.variables.productListFile>
+                        HANDLE_RULESET_VERSIONS: <+pipeline.variables.handleRulesetVersions>
+                        LOCK_ACTION: <+pipeline.variables.rulesetAction>
+                        LOCK_SERVICE_PATH: <+pipeline.variables.rulesetServicePath>
+                        RESOLVE_INS_KEYS: <+pipeline.variables.resolveInsKeys>
+                        INS_KEYS_INPUT: <+pipeline.variables.productInsKeys>
+                        INS_KEY_FILE: <+pipeline.variables.insKeyFile>
+                        PROPERTIES_SOURCE: <+pipeline.variables.propertiesSource>
+                        REPO_PROPS: <+pipeline.variables.repoPropertiesFile>
+                        PREPARE_EXPORT_FOLDER: <+pipeline.variables.prepareExportFolder>
+                        DOWNLOAD_PREVIOUS_BUILD: <+pipeline.variables.downloadPreviousBuild>
+                        PEGA_URL: <+pipeline.variables.pegaUrl>
+                        PEGA_USER: <+pipeline.variables.pegaUser>
+                        PEGA_PASSWORD: <+secrets.getValue(<+pipeline.variables.pegaTokenSecret>)>
+                        SYSTEM_NAME: <+pipeline.variables.pegaSystemName>
+                        PEGA_APPLICATION: <+pipeline.variables.pegaApplicationName>
+                        PEGA_APPLICATION_VERSION: <+pipeline.variables.pegaApplicationVersion>
+                        PRODUCT_RULE: <+pipeline.variables.productRuleName>
+                        PRODUCT_VERSION: <+pipeline.variables.productRuleVersion>
+                        EXPORT_PATH: <+pipeline.variables.exportArchivePath>
+                        STAGING_DIR: <+pipeline.variables.artifactStagingDir>
+                        POOL_SIZE: <+pipeline.variables.prpcPoolSize>
+                        TIMEOUT: <+pipeline.variables.prpcRequestTimeout>
+                        ARTIFACTORY_URL: <+pipeline.variables.artifactoryUrl>
+                        ARTIFACTORY_USER: <+pipeline.variables.artifactoryUser>
+                        ARTIFACTORY_TOKEN: <+secrets.getValue(<+pipeline.variables.artifactoryTokenSecret>)>
+                        REPO: <+pipeline.variables.artifactoryRepo>
+                        SRC_PATH: <+pipeline.variables.artifactoryTargetPath>
+                        PATTERN: <+pipeline.variables.uploadPattern>
+                      command: |
+                        set -e
+                        mkdir -p "$WORK_DIR"
+
+                        # ---- product-rule / branch list ------------------------------------
+                        if [ "$VALIDATE_PRODUCT_LIST" = "true" ]; then
+                          test -f "$PRODUCT_LIST_FILE"
+                          # one product rule per line: <productName>,<version>
+                          grep -v '^ *#' "$PRODUCT_LIST_FILE" | grep -v '^ *$' \
+                            > "$WORK_DIR/products.csv"
+                          wc -l < "$WORK_DIR/products.csv"
+                        fi
+
+                        # ---- ruleset version locking ---------------------------------------
+                        if [ "$HANDLE_RULESET_VERSIONS" = "true" ]; then
+                          cat > "$WORK_DIR/HandleVersionRequestData.xml" <<XML
+                        <Request>
+                          <Action>${LOCK_ACTION}</Action>
+                          <ApplicationName>${PEGA_APPLICATION}</ApplicationName>
+                          <ApplicationVersion>${PEGA_APPLICATION_VERSION}</ApplicationVersion>
+                        </Request>
+                        XML
+                          curl -sSf -u "$PEGA_USER:$PEGA_PASSWORD" \
+                            -H 'Content-Type: text/xml' \
+                            --data-binary @"$WORK_DIR/HandleVersionRequestData.xml" \
+                            "$PEGA_URL$LOCK_SERVICE_PATH" | tee "$WORK_DIR/lock.out"
+                          grep -q 'Success' "$WORK_DIR/lock.out"
+                          # Bamboo reads the product INS key out of this response - keep it on disk
+                          sed -n 's@.*<ProductInsKey>\(.*\)</ProductInsKey>.*@\1@p' \
+                            "$WORK_DIR/lock.out" | head -1 > "$WORK_DIR/ins_keys.txt" || true
+                        fi
+
+                        # ---- product INS keys (one export per key) --------------------------
+                        if [ "$RESOLVE_INS_KEYS" = "true" ]; then
+                          KEYS="$INS_KEYS_INPUT"
+                          if [ "$KEYS" = "NA" ] && [ -f "$INS_KEY_FILE" ]; then
+                            KEYS=$(grep -v '^ *#' "$INS_KEY_FILE" | grep -v '^ *$' | paste -sd, -)
+                          fi
+                          test -n "$KEYS"
+                          echo "product INS keys: $KEYS"
+                          printf '%s' "$KEYS" | tr ',' '\n' > "$WORK_DIR/ins_keys.txt"
+                        fi
+
+                        # ---- prpcServiceUtils properties (RULE_EXPORT only: JVM_PACKAGE never
+                        # ---- calls Pega) ---------------------------------------------------
+                        if [ "$BUILD_MODE" = "RULE_EXPORT" ]; then
+                          PROPS="$WORK_DIR/prpcServiceUtils.properties"
+                          if [ "$PROPERTIES_SOURCE" = "REPO" ]; then
+                            test -f "$REPO_PROPS"
+                            cp "$REPO_PROPS" "$PROPS"
+                            # the credentials never live in the repository copy
+                            sed -i '/^ *pega.rest.password=/d' "$PROPS"
+                            echo "pega.rest.password=$PEGA_PASSWORD" >> "$PROPS"
+                          else
+                            {
+                              echo "pega.rest.server.url=$PEGA_URL"
+                              echo "pega.rest.username=$PEGA_USER"
+                              echo "pega.rest.password=$PEGA_PASSWORD"
+                              echo "pega.system.name=$SYSTEM_NAME"
+                              echo "prpcserviceutils.pool.size=$POOL_SIZE"
+                              echo "prpcserviceutils.requestTimeOut=$TIMEOUT"
+                              echo "export.archive.path=$EXPORT_PATH"
+                              echo "export.productName=$PRODUCT_RULE"
+                              echo "export.productVersion=$PRODUCT_VERSION"
+                            } > "$PROPS"
+                          fi
+                          grep -v 'password' "$PROPS"
+                        fi
+
+                        # ---- export / staging folders --------------------------------------
+                        if [ "$PREPARE_EXPORT_FOLDER" = "true" ]; then
+                          mkdir -p "$EXPORT_PATH" "$STAGING_DIR"
+                          chmod -R 775 "$EXPORT_PATH" "$STAGING_DIR"
+                          ls -ld "$EXPORT_PATH" "$STAGING_DIR"
+                        fi
+
+                        # ---- previous package as the comparison baseline --------------------
+                        if [ "$DOWNLOAD_PREVIOUS_BUILD" = "true" ]; then
+                          mkdir -p "$WORK_DIR/previous"
+                          # Use JF_ACCESS_TOKEN to avoid exposing token on command line
+                          export JF_ACCESS_TOKEN="$ARTIFACTORY_TOKEN"
+                          jf c add ci --url="$ARTIFACTORY_URL" --interactive=false --overwrite=true
+                          LATEST=$(jf rt search --sort-by=created --sort-order=desc --limit=1 \
+                                    "$REPO/$SRC_PATH/$PATTERN" \
+                                    | sed -n 's/.*"path": "\(.*\)".*/\1/p')
+                          if [ -n "$LATEST" ]; then
+                            jf rt download --flat=true "$LATEST" "$WORK_DIR/previous/"
+                            ls -l "$WORK_DIR/previous/"
+                          else
+                            echo "no previous build - baseline skipped"
+                          fi
+                          unset JF_ACCESS_TOKEN
+                        fi
+                # STEP 4 - BUILD. One container for the export and the packaging:
+                #   prpcServiceUtils -action export (Bamboo core of the 40 export plans)
+                #   'Pega Build' / 'Pega Build - Script' / 'Testing_Maven_Run'
+                #                                                -> runPegaPackageBuild
+                #   'Moving the artifacts to Finalproduct' / 'Create Product File'
+                #                                                -> collectProductFile
+                #   'Zip' of the Pega custom-Java / GAP code      -> buildMode = JVM_PACKAGE
+                - step:
+                    name: Pega_Build_Package
+                    identifier: Pega_Build_Package
+                    type: Run                           # CUSTOM - Harness has no Pega plugin
+                    timeout: 3h
+                    when:
+                      stageStatus: Success
+                    spec:
+                      connectorRef: <+pipeline.variables.dockerConnectorRef>
+                      image: <+pipeline.variables.buildImage>
+                      shell: Sh
+                      envVariables:
+                        BUILD_MODE: <+pipeline.variables.buildMode>
+                        PRPC_UTIL: <+pipeline.variables.prpcUtilPath>
+                        WORK_DIR: <+pipeline.variables.exportWorkDir>
+                        APP_DIR: <+pipeline.variables.appDir>
+                        HELPER_DIR: <+pipeline.variables.helperDir>
+                        EXPORT_PATH: <+pipeline.variables.exportArchivePath>
+                        STAGING_DIR: <+pipeline.variables.artifactStagingDir>
+                        PRODUCT_RULE: <+pipeline.variables.productRuleName>
+                        PRODUCT_VERSION: <+pipeline.variables.productRuleVersion>
+                        USE_INS_KEYS: <+pipeline.variables.resolveInsKeys>
+                        RUN_PACKAGE_BUILD: <+pipeline.variables.runPegaPackageBuild>
+                        COLLECT_PRODUCT_FILE: <+pipeline.variables.collectProductFile>
+                        OUT_DIR: <+pipeline.variables.buildOutputDir>
+                        SOURCE_FOLDER: <+pipeline.variables.sourceFolderToZip>
+                        ZIP_OUT_DIR: <+pipeline.variables.zipOutputDir>
+                        PREFIX: <+pipeline.variables.artifactPrefix>
+                        PEGA_URL: <+pipeline.variables.pegaUrl>
+                        PEGA_USER: <+pipeline.variables.pegaUser>
+                        PEGA_PASSWORD: <+secrets.getValue(<+pipeline.variables.pegaTokenSecret>)>
+                      command: |
+                        set -e
+                        PROPS="$WORK_DIR/prpcServiceUtils.properties"
+                        mkdir -p "$STAGING_DIR"
+
+                        if [ "$BUILD_MODE" = "RULE_EXPORT" ]; then
+                          mkdir -p "$EXPORT_PATH"
+                          run_export() {      # $1 = productInsKey or empty
+                            cp "$PROPS" export.properties
+                            if [ -n "$1" ]; then
+                              echo "export.productInsKey=$1" >> export.properties
+                            fi
+                            "$PRPC_UTIL"/prpcServiceUtils.sh export --connPropFile export.properties
+                          }
+                          if [ "$USE_INS_KEYS" = "true" ] && [ -s "$WORK_DIR/ins_keys.txt" ]; then
+                            while read -r KEY; do
+                              [ -z "$KEY" ] && continue
+                              echo "exporting $KEY"
+                              run_export "$KEY"
+                            done < "$WORK_DIR/ins_keys.txt"
+                          else
+                            echo "exporting $PRODUCT_RULE $PRODUCT_VERSION"
+                            run_export ""
+                          fi
+                          ls -l "$EXPORT_PATH"
+
+                          # helper pom turns the exported rules into the deployable package
+                          if [ "$RUN_PACKAGE_BUILD" = "true" ]; then
+                            mkdir -p "$OUT_DIR"
+                            mvn --batch-mode -f "$HELPER_DIR/pom.xml" clean install \
+                              -DprpcUtil="$PRPC_UTIL" \
+                              -Dpegaurl="$PEGA_URL" \
+                              -Dpegauser="$PEGA_USER" \
+                              -Dpegapassword="$PEGA_PASSWORD" \
+                              -Ddirectory="$OUT_DIR" \
+                              -DproductName="$PRODUCT_RULE" \
+                              -DproductVersion="$PRODUCT_VERSION" \
+                              -Doperation=export
+                            ls -l "$OUT_DIR"
+                          fi
+
+                          # Bamboo copies out of the Pega export folder; the helper build (if it
+                          # ran) writes into its own output folder - both are collected here.
+                          if [ "$COLLECT_PRODUCT_FILE" = "true" ]; then
+                            find "$EXPORT_PATH" "$OUT_DIR" -maxdepth 2 -name '*.zip' -type f \
+                              -exec cp -v {} "$STAGING_DIR"/ \; 2>/dev/null || true
+                            ls -l "$STAGING_DIR"
+                            ls "$STAGING_DIR" | head -1 > "$WORK_DIR/artifact_name.txt"
+                          fi
+                        else
+                          # JVM_PACKAGE: zip the Pega custom-Java / GAP code
+                          # (build/zippedartifacts/FinalCode) -> PEGAJVM_<timestamp>.zip
+                          mkdir -p "$ZIP_OUT_DIR"
+                          STAMP=$(date +%m%d%Y%H%M%S)
+                          ZIP="${PREFIX}_${STAMP}.zip"
+                          WS=$(pwd)
+                          (cd "$APP_DIR/$SOURCE_FOLDER" && zip -r "$WS/$ZIP_OUT_DIR/$ZIP" .)
+                          sha256sum "$ZIP_OUT_DIR/$ZIP" | cut -d' ' -f1 \
+                            > "$ZIP_OUT_DIR/$ZIP.sha256"
+                          cp "$ZIP_OUT_DIR/$ZIP" "$STAGING_DIR/$ZIP"
+                          printf '%s' "$ZIP" > "$WORK_DIR/artifact_name.txt"
+                        fi
+                # STEP 5 - VERIFY / CHECK-IN. One container for:
+                #   'Sourcecode Checkin'                          -> checkinExportedRules
+                #   'Check Guardrail Compliance' / 'PEGA Metrics' / 'Pega Test Coverage'
+                #                                                -> runGuardrailMetrics
+                #   'Pega Unit Test'                              -> runPegaUnit
+                # The PegaUnit suite is asked for its JUnit XML report and the XML is published
+                # through the step's reports block, so the results are visible on the Tests tab
+                # of the execution instead of only in the step log.
+                - step:
+                    name: Pega_Verify
+                    identifier: Pega_Verify
+                    type: Run                           # CUSTOM - Pega REST calls
+                    timeout: 1h
+                    when:
+                      stageStatus: Success
+                    spec:
+                      connectorRef: <+pipeline.variables.dockerConnectorRef>
+                      image: <+pipeline.variables.buildImage>
+                      shell: Sh
+                      envVariables:
+                        APP_DIR: <+pipeline.variables.appDir>
+                        CHECKIN: <+pipeline.variables.checkinExportedRules>
+                        GIT_USER: <+secrets.getValue(<+pipeline.variables.gitUserSecret>)>
+                        GIT_TOKEN: <+secrets.getValue(<+pipeline.variables.gitTokenSecret>)>
+                        CHECKIN_BRANCH: <+pipeline.variables.checkinBranch>
+                        RUN_GUARDRAIL: <+pipeline.variables.runGuardrailMetrics>
+                        GUARDRAIL_SERVICE_PATH: <+pipeline.variables.guardrailServicePath>
+                        GUARDRAIL_TARGET: <+pipeline.variables.guardrailTargetScore>
+                        FAIL_ON_METRICS: <+pipeline.variables.failOnMetrics>
+                        RUN_PEGA_UNIT: <+pipeline.variables.runPegaUnit>
+                        SUITE: <+pipeline.variables.pegaUnitSuite>
+                        REPORT_DIR: <+pipeline.variables.testReportDir>
+                        PEGA_URL: <+pipeline.variables.pegaUrl>
+                        PEGA_USER: <+pipeline.variables.pegaUser>
+                        PEGA_PASSWORD: <+secrets.getValue(<+pipeline.variables.pegaTokenSecret>)>
+                        PEGA_APPLICATION: <+pipeline.variables.pegaApplicationName>
+                        PEGA_APPLICATION_VERSION: <+pipeline.variables.pegaApplicationVersion>
+                      command: |
+                        set -e
+                        mkdir -p "$REPORT_DIR"
+
+                        # ---- the exported rules are committed back so the repository always
+                        # ---- matches the product file that was built ------------------------
+                        if [ "$CHECKIN" = "true" ]; then
+                          cd "$APP_DIR"
+                          git config user.email "harness-ci@elevancehealth.com"
+                          git config user.name  "$GIT_USER"
+                          git add -A
+                          git diff --cached --quiet || \
+                            git commit -m "Pega rule export <+pipeline.sequenceId>"
+                          git push origin HEAD:"$CHECKIN_BRANCH"
+                          cd -
+                        fi
+
+                        # ---- guardrail score / test coverage. Bamboo never failed the build on
+                        # ---- the score, so failOnMetrics keeps it advisory by default -------
+                        if [ "$RUN_GUARDRAIL" = "true" ]; then
+                          curl -sSf -u "$PEGA_USER:$PEGA_PASSWORD" \
+                            "$PEGA_URL$GUARDRAIL_SERVICE_PATH?appName=$PEGA_APPLICATION&appVersion=$PEGA_APPLICATION_VERSION" \
+                            | tee guardrail.out
+                          SCORE=$(sed -n 's/.*[Ss]core[^0-9]*\([0-9][0-9]*\).*/\1/p' guardrail.out \
+                                   | head -1)
+                          echo "guardrail score: ${SCORE:-unknown} (target $GUARDRAIL_TARGET)"
+                          if [ "$FAIL_ON_METRICS" = "true" ] && [ -n "$SCORE" ]; then
+                            [ "$SCORE" -ge "$GUARDRAIL_TARGET" ]
+                          fi
+                        fi
+
+                        # ---- PegaUnit suite. 'Accept: application/xml' makes the Pega unit-test
+                        # ---- service answer with the JUnit XML report Harness can render -----
+                        if [ "$RUN_PEGA_UNIT" = "true" ]; then
+                          curl -sSf -u "$PEGA_USER:$PEGA_PASSWORD" \
+                            -H 'Accept: application/xml' \
+                            -X POST "$PEGA_URL/api/v1/unittests/suites/$SUITE" \
+                            -o "$REPORT_DIR/pegaunit-junit.xml"
+                          # the report is the result: a failed testcase fails the step through the
+                          # reports block below, so the log only has to show what was produced
+                          head -20 "$REPORT_DIR/pegaunit-junit.xml"
+                        fi
+                      # PegaUnit results are published as JUnit XML (Tests tab of the execution)
+                      reports:
+                        type: JUnit
+                        spec:
+                          paths:
+                            - <+pipeline.variables.testReportDir>/*.xml
+                # STEP 6 - Bamboo 'JFrog CLI - Upload Artifact' / 'Deploy to Artifactory' /
+                # 'Artifactory Pega': the product file is published. The Bamboo spec file, the
+                # checksum helper and the pip install disappear - this is one native step.
+                - step:
+                    name: Publish_Artifact
+                    identifier: Publish_Artifact
+                    type: ArtifactoryUpload              # NATIVE
+                    timeout: 20m
+                    when:
+                      stageStatus: Success
+                      condition: <+pipeline.variables.publishArtifact> == "true"
+                    spec:
+                      connectorRef: <+pipeline.variables.artifactoryConnectorRef>
+                      target: <+pipeline.variables.artifactoryRepo>/<+pipeline.variables.artifactoryTargetPath>/
+                      # every mode stages its zip here, so this one line works for every plan
+                      sourcePath: <+pipeline.variables.artifactStagingDir>/<+pipeline.variables.uploadPattern>
+      # ------------------------------------------------------------------------------------------
+      # NOTIFY STAGE - the Email step type is NOT available inside a CI stage (CI only accepts
+      # Run / RunTests / Plugin / GitClone / Background / *Upload / Save-Restore-Cache / Security /
+      # BuildAndPushDockerRegistry ... ). It lives in a Custom stage, which runs on the delegate
+      # and needs no build infrastructure.
+      #
+      # The Bamboo 'Prepare for Jfrog CLI and Push To XLR' hand-off is intentionally NOT carried
+      # over: GBD_PEGA_Deploy_Import_Pipeline owns the deployment, so XL Release is not part of
+      # the Harness flow any more.
+      # ------------------------------------------------------------------------------------------
+      - stage:
+          name: Notify
+          identifier: Notify
+          type: Custom
+          tags: {}
+          # a failed notification must not fail the build
+          failureStrategies:
+            - onFailure:
+                errors:
+                  - AllErrors
+                action:
+                  type: Ignore
+          when:
+            pipelineStatus: Success
+          spec:
+            execution:
+              steps:
+                # Bamboo 'Email with build details' / 'Send Pega Health Check Reports
+                # notification'.
+                - step:
+                    name: Notify_Build_Result
+                    identifier: Notify_Build_Result
+                    type: Email                          # NATIVE
+                    timeout: 10m
+                    when:
+                      stageStatus: Success
+                      condition: <+pipeline.variables.sendNotification> == "true"
+                    spec:
+                      to: <+pipeline.variables.notifyEmail>
+                      cc: ""
+                      subject: "Pega build <+pipeline.variables.appName> #<+pipeline.sequenceId> - <+pipeline.status>"
+                      body: |
+                        Application : <+pipeline.variables.appName> (<+pipeline.variables.apmId>)
+                        Build mode  : <+pipeline.variables.buildMode>
+                        Product     : <+pipeline.variables.productRuleName> <+pipeline.variables.productRuleVersion>
+                        Artifactory : <+pipeline.variables.artifactoryRepo>/<+pipeline.variables.artifactoryTargetPath>/
+                        Pipeline    : <+pipeline.executionUrl>
+
+    # =========================================================================================
+    # VARIABLES - grouped stage by stage and step by step, in execution order.
+    # Fill them per plan (pipeline level) or per environment (input set).
+    # =========================================================================================
+    variables:
+      # -----------------------------------------------------------------------------------
+      # GROUP 0 - IDENTITY AND MODES (the switches that replace a second template)
+      # -----------------------------------------------------------------------------------
+      - name: buildMode
+        type: String
+        description: "RULE_EXPORT = prpcServiceUtils exports the product rule (40 of the 45 Bamboo
+                      plans). JVM_PACKAGE = the Pega custom-Java / GAP code is zipped (5 plans).
+                      Nothing else changes between them."
+        value: <+input>.allowedValues(RULE_EXPORT,JVM_PACKAGE).default(RULE_EXPORT)
+      - name: propertiesSource
+        type: String
+        description: "GENERATE = the prpcServiceUtils properties file is written from these inputs
+                      (Bamboo 'Replace' / 'team2' / 'settings.xml' - 31/45 plans).
+                      REPO = the file the repository carries is used."
+        value: <+input>.allowedValues(GENERATE,REPO).default(GENERATE)
+      - name: apmId
+        type: String
+        description: "APM ID of the Bamboo project (or the project name when it has no APM ID)"
+        value: <+input>
+      - name: appName
+        type: String
+        description: "Application short name, e.g. FICR / SPS_PEGA / EFuse"
+        value: <+input>
+      - name: releaseDate
+        type: String
+        description: "Release-date folder of the Bamboo release_date variable; fill it into
+                      artifactoryTargetPath when the path carries the release date"
+        value: <+input>.default(NA)
+
+      # -----------------------------------------------------------------------------------
+      # STAGE Pega_Export_Build - build infrastructure and workspace
+      # -----------------------------------------------------------------------------------
+      - name: k8sConnectorRef
+        type: String
+        description: "Kubernetes connector used as CI build infrastructure"
+        value: <+input>
+      - name: k8sNamespace
+        type: String
+        description: "Namespace for the CI pods"
+        value: <+input>
+      - name: dockerConnectorRef
+        type: String
+        description: "Registry connector for the Run step image"
+        value: <+input>
+      - name: buildImage
+        type: String
+        description: "Pinned image with Java, Maven, prpcServiceUtils, zip, curl and JFrog CLI
+                      (replaces the Bamboo agent capabilities, the 'Vault Token' and the pip
+                      install tasks)"
+        value: <+input>
+      - name: exportWorkDir
+        type: String
+        description: "Shared working folder of the stage (properties file, INS keys, baseline)"
+        value: <+input>.default(/shared/pega_export)
+
+      # ---- STEP 1: Clone_Application_Repo (GitClone - NATIVE, CORE) ----------------------
+      - name: pegaRepoConnectorRef
+        type: String
+        description: "Bitbucket connector for the application repository"
+        value: <+input>
+      - name: pegaRepo
+        type: String
+        description: "RULE_EXPORT: the Pega rules / DevOps-scripts repo of the application.
+                      JVM_PACKAGE: the Pega custom-Java (JVM/GAP) repo"
+        value: <+input>
+      - name: pegaBranch
+        type: String
+        description: "Branch of the application repository"
+        value: <+input>.default(master)
+      - name: appDir
+        type: String
+        description: "Directory the application repository is cloned into"
+        value: <+input>.default(/harness/app)
+
+      # ---- STEP 2: Clone_Build_Helper_Repo (GitClone - NATIVE) ---------------------------
+      - name: cloneHelperRepo
+        type: String
+        description: "SWITCH - clone the helper / DevOps-scripts repository (Bamboo 'Checkout
+                      Default Repository', gbd_pega_build, DevopsUtilities)"
+        value: <+input>.allowedValues(true,false).default(true)
+      - name: helperRepoConnectorRef
+        type: String
+        description: "Connector for the helper repository"
+        value: <+input>.default(NA)
+      - name: helperRepo
+        type: String
+        description: "Helper repository (Bamboo gbd_pega_build / DevopsUtilities)"
+        value: <+input>.default(NA)
+      - name: helperBranch
+        type: String
+        description: "Branch of the helper repository"
+        value: <+input>.default(master)
+      - name: helperDir
+        type: String
+        description: "Directory the helper repository is cloned into"
+        value: <+input>.default(/harness/pega_helper)
+
+      # ---- STEP 3: Pega_Prepare (Run - CUSTOM) -------------------------------------------
+      # product-rule / branch list (Bamboo 'Validate Product files to be built' - 1/45 plans)
+      - name: validateProductList
+        type: String
+        description: "SWITCH - validate the product-rule / branch list before the export"
+        value: <+input>.allowedValues(true,false).default(false)
+      - name: productListFile
+        type: String
+        description: "CSV in the repository listing <productName>,<version> per line"
+        value: <+input>.default(NA)
+      # ruleset locking (Bamboo 'Handle unlock ruleset version' / 'Lock Ruleset Versions' - 5/45)
+      - name: handleRulesetVersions
+        type: String
+        description: "SWITCH - lock / unlock the ruleset versions through the Pega locking service"
+        value: <+input>.allowedValues(true,false).default(false)
+      - name: rulesetAction
+        type: String
+        description: "LOCK before the export, UNLOCK to release the versions again"
+        value: <+input>.allowedValues(LOCK,UNLOCK).default(LOCK)
+      - name: rulesetServicePath
+        type: String
+        description: "Path of the Pega locking service on the instance (Bamboo
+                      PreBuildServicePackage InitiateLockingProcess)"
+        value: <+input>.default(/PRRestService/PreBuildServicePackage/Service/InitiateLockingProcess)
+      # product INS keys (Bamboo 'ins keys' / 'multiple ins' - 13/45)
+      - name: resolveInsKeys
+        type: String
+        description: "SWITCH - export one product file per product INS key"
+        value: <+input>.allowedValues(true,false).default(false)
+      - name: productInsKeys
+        type: String
+        description: "Comma-separated product INS keys, or NA to read them from insKeyFile"
+        value: <+input>.default(NA)
+      - name: insKeyFile
+        type: String
+        description: "File in the repository holding one product INS key per line"
+        value: <+input>.default(NA)
+      # prpcServiceUtils properties (Bamboo 'Replace' / 'team2' / 'settings.xml' - 31/45)
+      - name: repoPropertiesFile
+        type: String
+        description: "propertiesSource=REPO: the prpcServiceUtils properties file in the repo"
+        value: <+input>.default(NA)
+      - name: pegaUrl
+        type: String
+        description: "Pega REST endpoint, e.g. https://<host>/prweb/PRRestService"
+        value: <+input>
+      - name: pegaUser
+        type: String
+        description: "Pega service account (Bamboo pega.username)"
+        value: <+input>
+      - name: pegaTokenSecret
+        type: String
+        description: "Harness secret id holding the Pega password / API token (replaces the Bamboo
+                      'Vault Token' task and the CyberArk lookup)"
+        value: <+input>
+      - name: pegaSystemName
+        type: String
+        description: "Pega system name printed by prpcServiceUtils (e.g. DefaultSystem)"
+        value: <+input>.default(DefaultSystem)
+      - name: prpcPoolSize
+        type: String
+        description: "Bamboo prpcserviceutils.pool.size"
+        value: <+input>.default(5)
+      - name: prpcRequestTimeout
+        type: String
+        description: "Bamboo prpcserviceutils.requestTimeOut (seconds)"
+        value: <+input>.default(700)
+      - name: productRuleName
+        type: String
+        description: "Product rule (RAP) that is exported, e.g. CSBD_DEVAPPS_CICD_TEST"
+        value: <+input>.default(NA)
+      - name: productRuleVersion
+        type: String
+        description: "Version of the product rule, e.g. 01-01-01"
+        value: <+input>.default(NA)
+      - name: pegaApplicationName
+        type: String
+        description: "Pega application (RULE-APPLICATION) - locking and guardrail steps"
+        value: <+input>.default(NA)
+      - name: pegaApplicationVersion
+        type: String
+        description: "Pega application version, e.g. 01.01.01"
+        value: <+input>.default(NA)
+      # export / staging folders (Bamboo 'File permission update on DEV server' - 15/45)
+      - name: prepareExportFolder
+        type: String
+        description: "SWITCH - create / permission the folder the export writes into"
+        value: <+input>.allowedValues(true,false).default(true)
+      - name: exportArchivePath
+        type: String
+        description: "export.archive.path - where prpcServiceUtils writes the product file"
+        value: <+input>.default(/shared/pega_export/ExportProduct)
+      - name: artifactStagingDir
+        type: String
+        description: "Single folder every mode copies the publishable zip into; it is the
+                      sourcePath of the native ArtifactoryUpload step"
+        value: <+input>.default(/shared/pega_export/artifacts)
+      # comparison baseline (Bamboo 'Download previous build from artifactory' - 1/45)
+      - name: downloadPreviousBuild
+        type: String
+        description: "SWITCH - keep the previous package as the comparison baseline"
+        value: <+input>.allowedValues(true,false).default(false)
+      - name: artifactoryUrl
+        type: String
+        description: "Artifactory base URL for the JFrog CLI (download only)"
+        value: <+input>.default(https://artifactory.elevancehealth.com/artifactory)
+      - name: artifactoryUser
+        type: String
+        description: "Artifactory service account for the JFrog CLI"
+        value: <+input>.default(NA)
+      - name: artifactoryTokenSecret
+        type: String
+        description: "Harness secret id with the Artifactory token"
+        value: <+input>.default(NA)
+
+      # ---- STEP 4: Pega_Build_Package (Run - CUSTOM, CORE) ------------------------------
+      - name: prpcUtilPath
+        type: String
+        description: "prpcServiceUtils location inside the build image (Bamboo -DprpcUtil)"
+        value: <+input>.default(/opt/prpcServiceUtils)
+      - name: runPegaPackageBuild
+        type: String
+        description: "SWITCH - run the helper pom that packages the exported rules (Bamboo 'Pega
+                      Build' / 'Pega Build - Script' - 15/40 export plans)"
+        value: <+input>.allowedValues(true,false).default(false)
+      - name: buildOutputDir
+        type: String
+        description: "Directory the packaged product file is written to (Bamboo pega_out)"
+        value: <+input>.default(/shared/pega_export/pega_out)
+      - name: collectProductFile
+        type: String
+        description: "SWITCH - copy the exported zip out of the Pega export folder into the
+                      staging folder (Bamboo 'Moving the artifacts to Finalproduct' - 15/45)"
+        value: <+input>.allowedValues(true,false).default(true)
+      - name: sourceFolderToZip
+        type: String
+        description: "buildMode=JVM_PACKAGE: folder inside the application repository that is
+                      zipped (Bamboo build/zippedartifacts/FinalCode source)"
+        value: <+input>.default(.)
+      - name: zipOutputDir
+        type: String
+        description: "Folder the zip is written to (Bamboo build/zippedartifacts/FinalCode)"
+        value: <+input>.default(build/zippedartifacts/FinalCode)
+      - name: artifactPrefix
+        type: String
+        description: "Zip name prefix (Bamboo produces PEGAJVM_<timestamp>.zip)"
+        value: <+input>.default(PEGAJVM)
+
+      # ---- STEP 5: Pega_Verify (Run - CUSTOM) ------------------------------------------
+      - name: checkinExportedRules
+        type: String
+        description: "SWITCH - commit the exported rules back to the repository (Bamboo
+                      'Sourcecode Checkin' - 5/45)"
+        value: <+input>.allowedValues(true,false).default(false)
+      - name: gitUserSecret
+        type: String
+        description: "Harness secret id with the git service account name"
+        value: <+input>.default(NA)
+      - name: gitTokenSecret
+        type: String
+        description: "Harness secret id with the git token / password"
+        value: <+input>.default(NA)
+      - name: checkinBranch
+        type: String
+        description: "Branch the exported rules are committed to"
+        value: <+input>.default(master)
+      - name: runGuardrailMetrics
+        type: String
+        description: "SWITCH - guardrail compliance / test coverage of the application (Bamboo
+                      'Check Guardrail Compliance', 'PEGA Metrics', 'Pega Test Coverage' - 7/45)"
+        value: <+input>.allowedValues(true,false).default(false)
+      - name: guardrailServicePath
+        type: String
+        description: "Path of the Pega guardrail service on the instance"
+        value: <+input>.default(/PRRestService/PegaGuardrailService/Service/GetScore)
+      - name: guardrailTargetScore
+        type: String
+        description: "Bamboo Guardrails_TargetScore"
+        value: <+input>.default(60)
+      - name: failOnMetrics
+        type: String
+        description: "Fail the build when the guardrail score is below the target (Bamboo never
+                      did - keep false unless the team wants a gate)"
+        value: <+input>.allowedValues(true,false).default(false)
+      - name: runPegaUnit
+        type: String
+        description: "SWITCH - run the PegaUnit suite (Bamboo 'Pega Unit Test')"
+        value: <+input>.allowedValues(true,false).default(false)
+      - name: pegaUnitSuite
+        type: String
+        description: "PegaUnit suite id"
+        value: <+input>.default(NA)
+      - name: testReportDir
+        type: String
+        description: "Folder the PegaUnit JUnit XML report is written to; Harness publishes every
+                      *.xml in it on the Tests tab of the execution"
+        value: <+input>.default(/harness/reports)
+
+      # ---- STEP 6: Publish_Artifact (ArtifactoryUpload - NATIVE) -----------------------
+      - name: publishArtifact
+        type: String
+        description: "SWITCH - publish the product file to Artifactory (25/45 Bamboo plans; the
+                      others leave it on the Pega shared folder)"
+        value: <+input>.allowedValues(true,false).default(true)
+      - name: artifactoryConnectorRef
+        type: String
+        description: "Artifactory connector"
+        value: <+input>.default(NA)
+      - name: artifactoryRepo
+        type: String
+        description: "Artifactory repository, e.g. gbdclaims-generic"
+        value: <+input>.default(NA)
+      - name: artifactoryTargetPath
+        type: String
+        description: "RULE_EXPORT: <app>/<release date>. JVM_PACKAGE: <app>/PEGA/JVM/<release date>"
+        value: <+input>.default(NA)
+      - name: uploadPattern
+        type: String
+        description: "File pattern picked up from artifactStagingDir"
+        value: <+input>.default(*.zip)
+
+      # ---- STAGE Notify: Notify_Build_Result (Email - NATIVE) --------------------------
+      - name: sendNotification
+        type: String
+        description: "SWITCH - email the build result (Bamboo 'Email with build details' - 2/45)"
+        value: <+input>.allowedValues(true,false).default(false)
+      - name: notifyEmail
+        type: String
+        description: "Comma-separated recipients"
+        value: <+input>.default(NA)
